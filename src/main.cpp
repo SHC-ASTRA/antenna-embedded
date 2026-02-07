@@ -11,6 +11,11 @@
 
 #include <Arduino.h>
 
+#include <Ethernet.h>
+#include <EthernetUdp.h>
+
+#include "AstraSensors.h"
+
 void setup() {
 
 }
