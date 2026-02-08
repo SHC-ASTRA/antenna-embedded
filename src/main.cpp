@@ -36,6 +36,7 @@ Adafruit_BNO055 bno;
 #define SLEEP 7
 #define M0 18
 #define M1 16
+#define ENABLE_PIN 5
 DRV8834 stepper(MOTOR_STEPS, DIR, STEP, SLEEP, M0, M1);
 
 
@@ -44,6 +45,8 @@ DRV8834 stepper(MOTOR_STEPS, DIR, STEP, SLEEP, M0, M1);
 //------------//
 
 #define ENABLE_MOVE
+#define DEBUG_PRINTS
+
 
 
 // ----------------- //
@@ -239,11 +242,57 @@ void loop() {
 
     // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
     // MADDY IMPORTANT ADD SERIAL PRINTS FOR DEBUGGING SENSORS AND POS OF STEPPER
-    Serial.print("Current Heading: ");
-    Serial.println(currentHeading);
-    Serial.print("Required Heading: ");
-    Serial.println(requiredHeading);
+#ifdef DEBUG_PRINTS
+    if(millis()-lastPrint > 2000) {
+        lastPrint = millis();
 
+        uint8_t system, gyro, accel, mag = 0;
+        bno.getCalibration(&system, &gyro, &accel, &mag);
+        Serial.println();
+        Serial.print("Calibration: Sys=");
+        Serial.print(system);
+        Serial.print(" Gyro=");
+        Serial.print(gyro);
+        Serial.print(" Accel=");
+        Serial.print(accel);
+        Serial.print(" Mag=");
+        Serial.print(mag);
+        Serial.println();
+
+         if (!gpsFoundOnBoot) {
+            Serial.println("GPS not found on boot.");
+        }
+        Serial.print("   My position: ");
+        Serial.print(my_pos[0], 7);
+        Serial.print(",  ");
+        Serial.print(my_pos[1], 7);
+        Serial.print(" (");
+        Serial.print(my_pos[2]);
+        Serial.print(" sats)");
+        Serial.println();
+
+        Serial.print("Rover position: ");
+        Serial.print(roverlat, 7);
+        Serial.print(",  ");
+        Serial.print(roverlon, 7);
+        Serial.println();
+
+        Serial.print("Current Heading: ");
+        Serial.println(currentHeading);
+        Serial.print("Required Heading: ");
+        Serial.println(requiredHeading);
+
+        Serial.print("Stepper State: ");
+        Serial.print(stepper.getCurrentState());
+        if(digitalRead(ENABLE_PIN) == HIGH) {
+            Serial.print(" Stepper Enabled");
+        } 
+        else {
+            Serial.print(" Stepper Disabled"); //double check this logic
+        }
+
+    }
+#endif
     // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
     // MADDY IMPORTANT ADD SEND TO BS 
     
