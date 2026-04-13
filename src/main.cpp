@@ -1,6 +1,6 @@
 /**
  * @file main.cpp
- * @author Riley McLain (rjm0037@uah.edu)
+ * @author Madeline Teer (mgt0010@uah.edu)
  * @brief Tracking antenna code, controls motor based on GPS information
  *
  */
@@ -15,7 +15,7 @@
 
 #include "AstraSensors.h"
 #include "AstraMisc.h"
-#include "DRV8834.h"
+#include "AccelStepper.h" // --> Documentation: https://www.airspayce.com/mikem/arduino/AccelStepper/classAccelStepper.html
 
 
 // ------------------ //
@@ -31,21 +31,20 @@ Adafruit_BNO055 bno;
 #define MOTOR_STEPS 200
 #define RPM 
 #define MICROSTEPS 
-#define DIR 20
-#define STEP 11
-#define SLEEP 7
-#define M0 18
-#define M1 16
-#define ENABLE_PIN 5
-DRV8834 stepper(MOTOR_STEPS, DIR, STEP, SLEEP, M0, M1);
-
+#define DIR 16
+#define STEP 23
+#define SLEEP 3
+#define M0 4
+#define M1 2
+#define ENABLE_PIN 19
+AccelStepper stepper(AccelStepper::DRIVER, STEP, DIR);
 
 //------------//
 //  Settings  //
 //------------//
 
-#define ENABLE_MOVE
-#define DEBUG_PRINTS
+//#define ENABLE_MOVE
+//#define DEBUG_PRINTS
 
 
 
@@ -65,9 +64,7 @@ long lastSensorPoll = 0;
 
 double roverlat = 0;
 double roverlon = 0;
-double my_pos[3] = {0};
-int currentHeading = 0;
-int requiredHeading = 0;
+double my_pos[4] = {0};
 
 enum MoveMode {
     LIMP = 0,
@@ -78,9 +75,9 @@ enum MoveMode {
 
 // --------------------- //
 // Function Decleration //
-// ------------------- //
-int calcHeading(double mylat, double mylon, double targetlat, double targetlon);
-float clamp_angle(float angle);
+// --------------------//
+
+void msgProcessing(String msg);
 
 
 //------------------------------------------------------------------------------------------------//
@@ -102,7 +99,7 @@ void setup() {
     // Communications //
     //-----------------//
 
-    Serial.begin(SERIAL_BAUD); // Didnt use astramsc.h because of the vectors header and AVR compatability
+    Serial.begin(SERIAL_BAUD); 
 
 
 
@@ -176,7 +173,24 @@ void setup() {
     //-----------------//
     //  Motor Driver  //
     //---------------//
+    pinMode(M0, OUTPUT);
+    pinMode(M1, OUTPUT);
+    /* microstepping settings for DRV8834
+        Mo  M1
+        0   0   Full step
+        0   1   1/8 step
+        1   0   1/2 step
+        z   0   1/4 step
+        1   1   1/16 step
+        1   z   1/32 step
+        impeedance on a pin can be set by -> pinMode(pin, INPUT);
+    */
+    digitalWrite(M0, LOW);          // 1/8 microstep
+    digitalWrite(M1, HIGH);         // 1/8 microstep
 
+    stepper.setMaxSpeed(250);       // steps per second
+    stepper.setAcceleration(80);   // steps per second^2
+    delay(10000);
 }
 
 //------------------------------------------------------------------------------------------------//
@@ -188,6 +202,11 @@ void loop() {
     if (millis() - lastRoverPos > 5000 && millis() - lastAlignment < 1000 && millis() > 5000) {
         // Stop if no rover position received in 5 seconds
     }
+    if(Serial.available()){
+        String message = Serial.readStringUntil('\n');
+        msgProcessing(message);
+
+    }
 
     // Polling sensors
     if (millis() - lastSensorPoll > 100) {
@@ -196,26 +215,28 @@ void loop() {
         // Poll BNO055 for orientation data
         sensors_event_t orientationData;
         bno.getEvent(&orientationData, Adafruit_BNO055::VECTOR_EULER);
-        currentHeading = orientationData.orientation.x;
+        Serial.println("bno done");
 
         // Poll GNSS for position data
         getPosition(myGNSS, my_pos);
-
-        requiredHeading = calcHeading(my_pos[0], my_pos[1], roverlat, roverlon);
-
-        currentHeading = clamp_angle(currentHeading);
-        requiredHeading = clamp_angle(requiredHeading);
+        Serial.println("gps done");
 
         // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-        // MADDY IMPORTANT LOOK INTO AND FIX IN A DIFFERENT WAY
-    
+        // MADDY IMPORTANT LOOK INTO AND FIX IN A DIFFERENT WAY THAN WRAPPING AROUND
+    /*
         if (requiredHeading > 170) {
             // If the required heading is greater than 170, we can assume it is a wraparound issue and set it to 170
         } else if (requiredHeading < -170) {
             // If the required heading is greater than -170, we can assume it is a wraparound issue and set it to -170
         }
-    }
+    */
+       
 
+        // lat, long, alti, sats, oX, oY, oZ
+        Serial.println(String(my_pos[0]) + "," + String(my_pos[1]) + "," + String(my_pos[3]) + "," + String(my_pos[2]) + "," + String(orientationData.orientation.x) + "," + String(orientationData.orientation.y) + "," + String(orientationData.orientation.z));
+
+    }
+   stepper.run();
     // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
     // MADDY IMPORTANT ADD SERIAL PRINTS FOR DEBUGGING SENSORS AND POS OF STEPPER
 #ifdef DEBUG_PRINTS
@@ -243,7 +264,7 @@ void loop() {
         Serial.print(",  ");
         Serial.print(my_pos[1], 7);
         Serial.print(" (");
-        Serial.print(my_pos[2]);
+        Serial.print(my_pos[3]);
         Serial.print(" sats)");
         Serial.println();
 
@@ -259,7 +280,7 @@ void loop() {
         Serial.println(requiredHeading);
 
         Serial.print("Stepper State: ");
-        Serial.print(stepper.getCurrentState());
+        Serial.print(stepper.currentPosition());
         if(digitalRead(ENABLE_PIN) == HIGH) {
             Serial.print(" Stepper Enabled");
         } 
@@ -271,7 +292,6 @@ void loop() {
 #endif
     // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
     // MADDY IMPORTANT ADD SEND TO BS 
-    
 
 
 }
@@ -279,29 +299,26 @@ void loop() {
 //------------------------------------------------------------------------------------------------//
 //  Function definitions
 //------------------------------------------------------------------------------------------------//
+void msgProcessing(String message){
+    message.toLowerCase(); 
 
-int calcHeading(double mylat, double mylon, double targetlat, double targetlon)
-{
-    double my_lat_r = mylat * M_PI / 180.0;
-    double my_lon_r = mylon * M_PI / 180.0;
-    double t_lat_r = targetlat * M_PI / 180.0;
-    double t_lon_r = targetlon * M_PI / 180.0;
-    double x = cos(t_lat_r) * sin(t_lon_r - my_lon_r);
-    double y = cos(my_lat_r) * sin(t_lat_r) - sin(my_lat_r) * cos(t_lat_r) * cos(t_lon_r - my_lon_r);
+    if(message=="ping"){
+        Serial.println("pong");
+    }
+    else if(message=="center"){
+        //add logic
 
-    int deg = atan2(x, y) * 180.0 / M_PI;  // Calculate angle and convert to degrees [-180, 180]
-    return (deg + 360) % 360;  // Normalize to 0-360 degrees
+    }
+    else if(message == "stop"){
+        // add logic
+        stepper.stop();
+    }
+    else {
+        if(message.substring(0, 5)=="angle"){
+            float angle = message.substring(5).toFloat();
+            angle = (angle * 360)/ 1600
+        }
+
+    }
 }
 
-float clamp_angle(float angle)
-{
-      angle = fmod(angle, 360.0);
-    if (angle < 0) {
-        angle += 360;
-    }
-    if (angle > 180) {
-        angle -= 360;
-    }
-    return angle;
-
-}
