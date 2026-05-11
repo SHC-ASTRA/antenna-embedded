@@ -15,8 +15,7 @@
 
 #include "AstraSensors.h"
 #include "AstraMisc.h"
-#include "AccelStepper.h" // --> Documentation: https://www.airspayce.com/mikem/arduino/AccelStepper/classAccelStepper.html
-
+#include "ODriveCAN.h"
 
 // ------------------ //
 // Component Classes //
@@ -26,18 +25,6 @@ SFE_UBLOX_GNSS myGNSS;
 
 Adafruit_BNO055 bno;
 
-// Motor Driver
-#define STOPPER_PIN
-#define MOTOR_STEPS 200
-#define RPM 
-#define MICROSTEPS 
-#define DIR 16
-#define STEP 23
-#define SLEEP 3
-#define M0 4
-#define M1 2
-#define ENABLE_PIN 19
-AccelStepper stepper(AccelStepper::DRIVER, STEP, DIR);
 
 //------------//
 //  Settings  //
@@ -46,6 +33,58 @@ AccelStepper stepper(AccelStepper::DRIVER, STEP, DIR);
 //#define ENABLE_MOVE
 //#define DEBUG_PRINTS
 
+
+
+
+//--------------//
+//  CAN Setup  //
+//------------//
+
+    #define CAN_BAUDRATE 250000
+    #define ODRV0_NODE_ID 0
+
+    // See https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/peripherals/twai.html
+    #include "driver/twai.h"
+    #include "ODriveESP32TWAI.hpp"
+
+    #define ESP32_TWAI_TX_PIN 47
+    #define ESP32_TWAI_RX_PIN 48
+
+    ESP32TWAIIntf can_intf;
+
+    bool setupCan() {
+        twai_general_config_t g_config = TWAI_GENERAL_CONFIG_DEFAULT(
+            (gpio_num_t)ESP32_TWAI_TX_PIN,
+            (gpio_num_t)ESP32_TWAI_RX_PIN,
+            TWAI_MODE_NORMAL
+        );
+
+        twai_timing_config_t t_config;
+        switch (CAN_BAUDRATE) {
+            case 1000000: t_config = TWAI_TIMING_CONFIG_1MBITS(); break;
+            case 800000:  t_config = TWAI_TIMING_CONFIG_800KBITS(); break;
+            case 500000:  t_config = TWAI_TIMING_CONFIG_500KBITS(); break;
+            case 250000:  t_config = TWAI_TIMING_CONFIG_250KBITS(); break;
+            case 125000:  t_config = TWAI_TIMING_CONFIG_125KBITS(); break;
+            case 100000:  t_config = TWAI_TIMING_CONFIG_100KBITS(); break;
+            case 50000:   t_config = TWAI_TIMING_CONFIG_50KBITS(); break;
+            case 25000:   t_config = TWAI_TIMING_CONFIG_25KBITS(); break;
+            default:      t_config = TWAI_TIMING_CONFIG_250KBITS(); break;
+        }
+
+        twai_filter_config_t f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+
+        if (twai_driver_install(&g_config, &t_config, &f_config) != ESP_OK) {
+            return false;
+        }
+
+        if (twai_start() != ESP_OK) {
+            twai_driver_uninstall();
+            return false;
+        }
+
+        return true;
+    }
 
 
 // ----------------- //
@@ -66,18 +105,51 @@ double roverlat = 0;
 double roverlon = 0;
 double my_pos[4] = {0};
 
-enum MoveMode {
-    LIMP = 0,
-    HOLD,
-    TRACK
-} moveMode;
 
 
 // --------------------- //
 // Function Decleration //
 // --------------------//
-
 void msgProcessing(String msg);
+
+// ------------- //
+// ODrive Setup //
+// ------------//
+
+// Instantiate ODrive objects
+ODriveCAN odrv0(wrap_can_intf(can_intf), ODRV0_NODE_ID); // Standard CAN message ID
+ODriveCAN* odrives[] = {&odrv0}; // Make sure all ODriveCAN instances are accounted for here
+
+struct ODriveUserData {
+  Heartbeat_msg_t last_heartbeat;
+  bool received_heartbeat = false;
+  Get_Encoder_Estimates_msg_t last_feedback;
+  bool received_feedback = false;
+};
+
+// Keep some application-specific user data for every ODrive.
+ODriveUserData odrv0_user_data;
+
+// Called every time a Heartbeat message arrives from the ODrive
+void onHeartbeat(Heartbeat_msg_t& msg, void* user_data) {
+  ODriveUserData* odrv_user_data = static_cast<ODriveUserData*>(user_data);
+  odrv_user_data->last_heartbeat = msg;
+  odrv_user_data->received_heartbeat = true;
+}
+
+// Called every time a feedback message arrives from the ODrive
+void onFeedback(Get_Encoder_Estimates_msg_t& msg, void* user_data) {
+  ODriveUserData* odrv_user_data = static_cast<ODriveUserData*>(user_data);
+  odrv_user_data->last_feedback = msg;
+  odrv_user_data->received_feedback = true;
+}
+
+// Called for every message that arrives on the CAN bus
+void onCanMessage(const CanMsg& msg) {
+  for (auto odrive: odrives) {
+    onReceive(msg, *odrive);
+  }
+}
 
 
 //------------------------------------------------------------------------------------------------//
@@ -166,31 +238,37 @@ void setup() {
     }
 
     // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-    // MADDY IMPORTANT ADD STEPPER MOTOR DRIVER
+    // MADDY IMPORTANT ADD ODRIVE
     // MADDY HUGE
     // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
-    //-----------------//
-    //  Motor Driver  //
-    //---------------//
-    pinMode(M0, OUTPUT);
-    pinMode(M1, OUTPUT);
-    /* microstepping settings for DRV8834
-        Mo  M1
-        0   0   Full step
-        0   1   1/8 step
-        1   0   1/2 step
-        z   0   1/4 step
-        1   1   1/16 step
-        1   z   1/32 step
-        impeedance on a pin can be set by -> pinMode(pin, INPUT);
-    */
-    digitalWrite(M0, LOW);          // 1/8 microstep
-    digitalWrite(M1, HIGH);         // 1/8 microstep
+    // Register callbacks for the heartbeat and encoder feedback messages
+        odrv0.onFeedback(onFeedback, &odrv0_user_data);
+        odrv0.onStatus(onHeartbeat, &odrv0_user_data);
+     if (!setupCan()) {
+        Serial.println("CAN failed to initialize: reset required");
+     }
 
-    stepper.setMaxSpeed(250);       // steps per second
-    stepper.setAcceleration(80);   // steps per second^2
-    delay(10000);
+    while (!odrv0_user_data.received_heartbeat) {
+        pumpEvents(can_intf); //doccumentation shows taht this has been found to reduce the # of dropped messages
+    }                        // ^^ should be droped for applications requiring over 100Hz
+
+    odrv0.clearErrors();
+    odrv0.setControllerMode(
+        CONTROL_MODE_POSITION_CONTROL,
+        INPUT_MODE_TRAP_TRAJ
+    );
+    
+    // ASK DAVID
+    odrv0.setLimits(
+    0.3, // velocity limit (turns/sec)
+    2.0  // current limit (amps)
+    );
+
+    odrv0.setState(AXIS_STATE_CLOSED_LOOP_CONTROL);
+    delay(100);
+
+    
 }
 
 //------------------------------------------------------------------------------------------------//
@@ -198,6 +276,9 @@ void setup() {
 //------------------------------------------------------------------------------------------------//
 
 void loop() {
+
+    pumpEvents(can_intf);
+    
     // Timeouts
     if (millis() - lastRoverPos > 5000 && millis() - lastAlignment < 1000 && millis() > 5000) {
         // Stop if no rover position received in 5 seconds
@@ -215,30 +296,18 @@ void loop() {
         // Poll BNO055 for orientation data
         sensors_event_t orientationData;
         bno.getEvent(&orientationData, Adafruit_BNO055::VECTOR_EULER);
-        Serial.println("bno done");
 
         // Poll GNSS for position data
         getPosition(myGNSS, my_pos);
-        Serial.println("gps done");
-
-        // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-        // MADDY IMPORTANT LOOK INTO AND FIX IN A DIFFERENT WAY THAN WRAPPING AROUND
-    /*
-        if (requiredHeading > 170) {
-            // If the required heading is greater than 170, we can assume it is a wraparound issue and set it to 170
-        } else if (requiredHeading < -170) {
-            // If the required heading is greater than -170, we can assume it is a wraparound issue and set it to -170
-        }
-    */
        
-
+        //SENDING TO BASE STATION FEEDBACK
         // lat, long, alti, sats, oX, oY, oZ
         Serial.println(String(my_pos[0]) + "," + String(my_pos[1]) + "," + String(my_pos[3]) + "," + String(my_pos[2]) + "," + String(orientationData.orientation.x) + "," + String(orientationData.orientation.y) + "," + String(orientationData.orientation.z));
 
     }
-   stepper.run();
-    // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-    // MADDY IMPORTANT ADD SERIAL PRINTS FOR DEBUGGING SENSORS AND POS OF STEPPER
+
+    
+
 #ifdef DEBUG_PRINTS
     if(millis()-lastPrint > 2000) {
         lastPrint = millis();
@@ -279,20 +348,23 @@ void loop() {
         Serial.print("Required Heading: ");
         Serial.println(requiredHeading);
 
-        Serial.print("Stepper State: ");
-        Serial.print(stepper.currentPosition());
-        if(digitalRead(ENABLE_PIN) == HIGH) {
-            Serial.print(" Stepper Enabled");
-        } 
-        else {
-            Serial.print(" Stepper Disabled"); //double check this logic
+        if(odrv0_user_data.received_feedback){
+        Serial.print("Motor Pos: ");
+        Serial.println(odrv0_user_data.last_feedback.Pos_Estimate);
+        }
+
+        Serial.print("Axis State: ");
+        Serial.println(odrv0_user_data.last_heartbeat.Axis_State);
+
+        
+        if(odrv0_user_data.last_heartbeat.Axis_Error != 0){
+            Serial.print("ODrive Error: ");
+            Serial.println(odrv0_user_data.last_heartbeat.Axis_Error);
         }
 
     }
 #endif
-    // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-    // MADDY IMPORTANT ADD SEND TO BS 
-
+    
 
 }
 
@@ -310,13 +382,21 @@ void msgProcessing(String message){
 
     }
     else if(message == "stop"){
-        // add logic
-        stepper.stop();
+        // Hold current position
+            float currentPos =
+                odrv0_user_data.last_feedback.Pos_Estimate;
+
+            odrv0.setPosition(currentPos);    
     }
     else {
         if(message.substring(0, 5)=="angle"){
+
+            // add zero offset meaning trns becomes (angle-offset)/360 * gearRatio
+            float gearRatio = 10;
             float angle = message.substring(5).toFloat();
-            angle = (angle * 360)/ 1600
+            angle = constrain(angle, -170, 170);
+            float turns = angle / 360.0 * gearRatio;
+            odrv0.setPosition(turns);
         }
 
     }
